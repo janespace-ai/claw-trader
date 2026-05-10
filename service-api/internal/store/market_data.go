@@ -104,6 +104,16 @@ type Symbol struct {
 // and Change24hPct (percent change vs the close ~24h ago).  Both are
 // nullable: when the underlying join returns no matching klines row,
 // the field is left as nil and the JSON wire format emits null.
+//
+// Implementation: two queries instead of a single LATERAL JOIN.  The
+// LATERAL pattern was elegant but devastating against the Timescale
+// hypertable in production — 250 symbols × 2 LATERALs forced 500
+// chunk-by-chunk scans without an `(symbol, ts DESC)` covering index,
+// taking >60 s.  The new shape uses one chunk-bounded scan
+// (`ts >= now - 25h`) to pull a small bar set into memory, then
+// computes last + prev close per symbol in Go.  Bar set size for 250
+// symbols × 25h × 12 bars/h ≈ 75 k rows, fits comfortably and the
+// chunk-scan is what Timescale is built for.
 func (s *Store) ListActiveSymbols(ctx context.Context, market string, limit int) ([]Symbol, error) {
 	if market == "" {
 		market = "futures"
@@ -111,61 +121,102 @@ func (s *Store) ListActiveSymbols(ctx context.Context, market string, limit int)
 	if limit <= 0 {
 		limit = 300
 	}
-	// LATERAL subqueries fetch latest 5m bar + bar from ~24h ago for
-	// each row in one round trip, leveraging the (symbol, ts DESC)
-	// hypertable index.  Postgres planner inlines this efficiently
-	// for a few hundred rows.
-	klinesTable := fmt.Sprintf("%s.%s_5m", s.schema, market)
-	sql := fmt.Sprintf(`
-		WITH active AS (
-			SELECT symbol, market, rank, COALESCE(volume_24h_quote, 0) AS vol_q, status, updated_at
-			FROM %s.symbols
-			WHERE market = $1 AND rank IS NOT NULL AND status = 'active'
-			ORDER BY rank ASC
-			LIMIT $2
-		)
-		SELECT a.symbol, a.market, a.rank, a.vol_q, a.status, a.updated_at,
-		       last.close AS last_price,
-		       prev.close AS prev_close
-		FROM active a
-		LEFT JOIN LATERAL (
-			SELECT close FROM %s
-			WHERE symbol = a.symbol
-			ORDER BY ts DESC
-			LIMIT 1
-		) last ON true
-		LEFT JOIN LATERAL (
-			SELECT close FROM %s
-			WHERE symbol = a.symbol AND ts <= NOW() - INTERVAL '24 hours'
-			ORDER BY ts DESC
-			LIMIT 1
-		) prev ON true
-	`, s.schema, klinesTable, klinesTable)
-	rows, err := s.pool.Query(ctx, sql, market, limit)
+
+	// 1) Active symbol metadata (fast — small `claw.symbols` table).
+	symRows, err := s.pool.Query(ctx, fmt.Sprintf(`
+		SELECT symbol, market, rank, COALESCE(volume_24h_quote, 0), status, updated_at
+		FROM %s.symbols
+		WHERE market = $1 AND rank IS NOT NULL AND status = 'active'
+		ORDER BY rank ASC
+		LIMIT $2
+	`, s.schema), market, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list symbols: %w", err)
 	}
-	defer rows.Close()
+	defer symRows.Close()
 
 	result := make([]Symbol, 0, limit)
-	for rows.Next() {
+	universe := make([]string, 0, limit)
+	for symRows.Next() {
 		var sym Symbol
 		var rank *int
-		var lastPrice, prevClose *float64
-		if err := rows.Scan(&sym.Symbol, &sym.Market, &rank, &sym.Volume24hQuote, &sym.Status, &sym.UpdatedAt, &lastPrice, &prevClose); err != nil {
+		if err := symRows.Scan(&sym.Symbol, &sym.Market, &rank, &sym.Volume24hQuote, &sym.Status, &sym.UpdatedAt); err != nil {
 			return nil, err
 		}
 		sym.Rank = rank
-		sym.LastPrice = lastPrice
-		// 24h pct = (last - prev) / prev * 100; null when either
-		// missing or prev is zero.
-		if lastPrice != nil && prevClose != nil && *prevClose != 0 {
-			pct := (*lastPrice - *prevClose) / *prevClose * 100
-			sym.Change24hPct = &pct
-		}
 		result = append(result, sym)
+		universe = append(universe, sym.Symbol)
 	}
-	return result, rows.Err()
+	if err := symRows.Err(); err != nil {
+		return nil, err
+	}
+	if len(result) == 0 {
+		return result, nil
+	}
+
+	// 2) Pull the last ~25 hours of 5m bars for every symbol in one
+	//    chunk-scoped scan — Timescale's chunk-by-time partitioning
+	//    handles this efficiently regardless of per-symbol indexing.
+	//    Then compute last + prev close per symbol in Go.
+	klinesTable := fmt.Sprintf("%s.%s_5m", s.schema, market)
+	barRows, err := s.pool.Query(ctx, fmt.Sprintf(`
+		SELECT symbol, ts, close
+		FROM %s
+		WHERE symbol = ANY($1) AND ts >= NOW() - INTERVAL '25 hours'
+		ORDER BY symbol, ts
+	`, klinesTable), universe)
+	if err != nil {
+		// Soft-fail: still return the symbols, just with nil price/pct.
+		// (e.g. cold start before any klines exist for the market.)
+		return result, nil
+	}
+	defer barRows.Close()
+
+	// Walk the bars (already sorted by symbol asc, then ts asc) and for
+	// each symbol track the latest close + the latest close at-or-before
+	// the 24h cutoff.
+	cutoff := time.Now().UTC().Add(-24 * time.Hour)
+	type priceTrack struct {
+		last *float64
+		prev *float64
+	}
+	tracks := make(map[string]*priceTrack, len(universe))
+	for barRows.Next() {
+		var (
+			symbol string
+			ts     time.Time
+			close  float64
+		)
+		if err := barRows.Scan(&symbol, &ts, &close); err != nil {
+			return nil, err
+		}
+		t, ok := tracks[symbol]
+		if !ok {
+			t = &priceTrack{}
+			tracks[symbol] = t
+		}
+		c := close // copy so &close doesn't alias the loop variable
+		t.last = &c
+		if !ts.After(cutoff) {
+			t.prev = &c
+		}
+	}
+	if err := barRows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range result {
+		t, ok := tracks[result[i].Symbol]
+		if !ok {
+			continue
+		}
+		result[i].LastPrice = t.last
+		if t.last != nil && t.prev != nil && *t.prev != 0 {
+			pct := (*t.last - *t.prev) / *t.prev * 100
+			result[i].Change24hPct = &pct
+		}
+	}
+	return result, nil
 }
 
 // Gap mirrors data-aggregator's gap payload shape.
