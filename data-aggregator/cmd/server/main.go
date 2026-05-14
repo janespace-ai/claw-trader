@@ -7,12 +7,19 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
 	"github.com/cloudwego/hertz/pkg/app/server"
 
+	"github.com/janespace-ai/claw-trader/data-aggregator/internal/aggregator"
 	"github.com/janespace-ai/claw-trader/data-aggregator/internal/config"
+	"github.com/janespace-ai/claw-trader/data-aggregator/internal/fetcher"
+	"github.com/janespace-ai/claw-trader/data-aggregator/internal/ingest"
+	"github.com/janespace-ai/claw-trader/data-aggregator/internal/ingest/gapmon"
+	"github.com/janespace-ai/claw-trader/data-aggregator/internal/ingest/rollup"
+	"github.com/janespace-ai/claw-trader/data-aggregator/internal/ingest/ws"
 	"github.com/janespace-ai/claw-trader/data-aggregator/internal/router"
 	"github.com/janespace-ai/claw-trader/data-aggregator/internal/service"
 	"github.com/janespace-ai/claw-trader/data-aggregator/internal/store"
@@ -24,7 +31,7 @@ func main() {
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds | log.Lshortfile)
-	log.Printf("data-aggregator starting (headless worker mode)")
+	log.Printf("data-aggregator starting (continuous-ingest mode)")
 
 	// 1. Load config (YAML + env overrides).
 	cfg, err := config.Load(configPath)
@@ -51,33 +58,91 @@ func main() {
 	}
 	log.Printf("migrations applied")
 
-	// 3. Sync orchestrator.
+	// 3. Existing boot orchestrator (S3 backfill + REST gap-fill).
 	syncSvc := service.NewSyncService(*cfg, st)
 
-	// 4. Minimal HTTP server — only /healthz. Intended to bind to 127.0.0.1.
+	// 4. Realtime ingest pipeline (added by ws-realtime-and-gap-monitor).
+	//    Subscriptions are derived from the symbols table — but at boot
+	//    that table may still be empty (S3 sync hasn't filled it yet).
+	//    We snapshot what's there RIGHT NOW; symbols added later get
+	//    picked up on next process restart.  Future work can add a
+	//    periodic symbol-list refresh inside WS itself.
+	symbols, err := st.ActiveSymbols(ctx, "futures", cfg.Sync.TopSymbols)
+	if err != nil {
+		log.Printf("active symbols: %v (proceeding with empty universe — WS will be idle)", err)
+	}
+	symbolNames := make([]string, 0, len(symbols))
+	for _, s := range symbols {
+		symbolNames = append(symbolNames, s.Symbol)
+	}
+	log.Printf("realtime universe: %d active symbols", len(symbolNames))
+
+	apiFetcher := fetcher.NewAPIFetcher(cfg.Gateio, cfg.Sync, st)
+	agg := aggregator.New(st)
+
+	wsIngester := ws.NewIngester(cfg.Realtime, "futures", st, symbolNames)
+	gapMon := gapmon.NewMonitor(cfg.GapMonitor, "futures",
+		cfg.Realtime.WSSubscribeInterval, st, apiFetcher, symbolNames)
+	rollupCron := rollup.NewCron(cfg.Rollup, agg)
+
+	// 5. Minimal HTTP server — /healthz now exposes ws.* fields.
 	addr := fmt.Sprintf("%s:%d", cfg.Server.Address, cfg.Server.Port)
 	h := server.New(
 		server.WithHostPorts(addr),
 		server.WithReadTimeout(30*time.Second),
 		server.WithWriteTimeout(30*time.Second),
 	)
-	router.Register(h)
-
+	wsState := wsIngester.State()
+	silenceWindow := time.Duration(cfg.Realtime.SilenceReconnectSec) * time.Second
+	router.Register(h, func() router.WSStatus {
+		s := wsState.Snapshot(silenceWindow)
+		return router.WSStatus{
+			Connected:          s.Connected,
+			LastMsgAgeSec:      s.LastMsgAgeSec,
+			SilentSymbolsCount: s.SilentSymbolsCount,
+			ReconnectsTotal:    s.ReconnectsTotal,
+		}
+	})
 	go func() {
 		log.Printf("HTTP /healthz listening on %s", addr)
 		h.Spin()
 	}()
 
-	// 5. Boot-time auto-sync. Runs in its own goroutine so /healthz is
-	// available as soon as DB + migrations are ready. Cold-start downloads
-	// may take hours; that is expected and MUST NOT block liveness.
+	// 6. Boot S3 + gap-fill + the three new continuous loops, all in
+	//    parallel.  Each goroutine is panic-recovered so a crash in one
+	//    loop doesn't take down the others (operator restart still
+	//    needed for hard failures).
 	taskID := syncSvc.RunBoot(ctx)
 	log.Printf("boot pipeline started task=%s (running in background)", taskID)
 
-	// 6. Wait for signal. After boot catch-up completes, the process stays
-	// alive (future WebSocket realtime work will live here).
+	for _, loop := range []ingest.Loop{wsIngester, gapMon, rollupCron} {
+		go runLoop(ctx, loop)
+	}
+
+	// 7. Wait for SIGTERM/SIGINT.  Cancelling ctx propagates to every
+	//    goroutine which exits cleanly.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
 	log.Printf("received signal: %v, shutting down", sig)
+	cancel()
+	// Give loops a brief grace period to exit cleanly before we drop dpx
+	// connections out from under them.
+	time.Sleep(2 * time.Second)
+}
+
+// runLoop wraps a Loop's Start with panic-recover + a final exit log.
+// Crashes in one ingest loop do not propagate to the others.
+func runLoop(ctx context.Context, l ingest.Loop) {
+	name := l.Name()
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[%s] PANIC: %v\n%s", name, r, debug.Stack())
+		}
+	}()
+	if err := l.Start(ctx); err != nil {
+		log.Printf("[%s] exited with error: %v", name, err)
+	} else {
+		log.Printf("[%s] exited cleanly", name)
+	}
 }

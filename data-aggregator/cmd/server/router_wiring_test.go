@@ -32,7 +32,7 @@ func TestHealthzWiring(t *testing.T) {
 		server.WithReadTimeout(5*time.Second),
 		server.WithWriteTimeout(5*time.Second),
 	)
-	router.Register(h)
+	router.Register(h, nil) // nil ws callback — pre-WS deployment shape
 
 	go h.Spin()
 	t.Cleanup(func() {
@@ -63,11 +63,14 @@ func TestHealthzWiring(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
 	}
 
-	var body map[string]string
+	// Body shape changed in ws-realtime-and-gap-monitor: top-level
+	// values can now be objects (when ws callback is wired), so decode
+	// into map[string]any and assert the `status` key.
+	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	if got := body["status"]; got != "ok" {
+	if got, _ := body["status"].(string); got != "ok" {
 		t.Fatalf("expected status=ok, got %q", got)
 	}
 }

@@ -195,6 +195,83 @@ func (s *Store) CopyCandles(ctx context.Context, market, interval string, rows [
 	return copied, nil
 }
 
+// UpsertCandle writes a single candle row, overwriting on conflict.
+//
+// Used by the WS ingester for hot-path closed-bar persistence — the
+// WS final event is the freshest ground truth, so it wins over anything
+// that happens to be there from a prior batch fetch.
+func (s *Store) UpsertCandle(ctx context.Context, market, interval string, c model.Candlestick) error {
+	table := s.TableName(market, interval)
+	sql := fmt.Sprintf(`
+		INSERT INTO %s (ts, symbol, open, high, low, close, volume, quote_volume)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (symbol, ts) DO UPDATE SET
+			open = EXCLUDED.open,
+			high = EXCLUDED.high,
+			low = EXCLUDED.low,
+			close = EXCLUDED.close,
+			volume = EXCLUDED.volume,
+			quote_volume = EXCLUDED.quote_volume
+	`, table)
+	_, err := s.pool.Exec(ctx, sql,
+		c.Ts, c.Symbol, c.Open, c.High, c.Low, c.Close, c.Volume, c.QuoteVolume)
+	if err != nil {
+		return fmt.Errorf("upsert candle: %w", err)
+	}
+	return nil
+}
+
+// InsertCandleIfAbsent inserts a candle only when no row exists at
+// (symbol, ts).  Used by the gap monitor — it MUST NOT clobber a row
+// that the WS ingester wrote between the gap-detect and the REST
+// fetch.
+func (s *Store) InsertCandleIfAbsent(ctx context.Context, market, interval string, c model.Candlestick) error {
+	table := s.TableName(market, interval)
+	sql := fmt.Sprintf(`
+		INSERT INTO %s (ts, symbol, open, high, low, close, volume, quote_volume)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		ON CONFLICT (symbol, ts) DO NOTHING
+	`, table)
+	_, err := s.pool.Exec(ctx, sql,
+		c.Ts, c.Symbol, c.Open, c.High, c.Low, c.Close, c.Volume, c.QuoteVolume)
+	if err != nil {
+		return fmt.Errorf("insert candle if absent: %w", err)
+	}
+	return nil
+}
+
+// MissingTimestamps returns the expected `ts` slots in [from, to] (at
+// the given interval) that have no row in the (market, interval, symbol)
+// table.  Used by the gap monitor for recent-window scans.
+//
+// The expected series is generated server-side via generate_series so
+// gaps are computed in one round trip per symbol.
+func (s *Store) MissingTimestamps(ctx context.Context, market, interval, symbol string, from, to time.Time, intervalSec int) ([]time.Time, error) {
+	table := s.TableName(market, interval)
+	sql := fmt.Sprintf(`
+		SELECT expected.ts FROM (
+			SELECT generate_series($1::timestamptz, $2::timestamptz, ($3 || ' seconds')::interval) AS ts
+		) expected
+		LEFT JOIN %s actual ON actual.ts = expected.ts AND actual.symbol = $4
+		WHERE actual.ts IS NULL
+		ORDER BY expected.ts
+	`, table)
+	rows, err := s.pool.Query(ctx, sql, from, to, intervalSec, symbol)
+	if err != nil {
+		return nil, fmt.Errorf("missing ts: %w", err)
+	}
+	defer rows.Close()
+	var out []time.Time
+	for rows.Next() {
+		var ts time.Time
+		if err := rows.Scan(&ts); err != nil {
+			return nil, err
+		}
+		out = append(out, ts)
+	}
+	return out, rows.Err()
+}
+
 // LatestTimestamp returns the most recent ts in the table for (market, interval, symbol),
 // or zero time when no rows exist.
 func (s *Store) LatestTimestamp(ctx context.Context, market, interval, symbol string) (time.Time, error) {

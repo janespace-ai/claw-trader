@@ -11,11 +11,14 @@ import (
 
 // Config is the root application configuration.
 type Config struct {
-	Server   ServerConfig   `yaml:"server"`
-	Database DatabaseConfig `yaml:"database"`
-	Gateio   GateioConfig   `yaml:"gateio"`
-	Sync     SyncConfig     `yaml:"sync"`
-	Gap      GapConfig      `yaml:"gap"`
+	Server     ServerConfig     `yaml:"server"`
+	Database   DatabaseConfig   `yaml:"database"`
+	Gateio     GateioConfig     `yaml:"gateio"`
+	Sync       SyncConfig       `yaml:"sync"`
+	Gap        GapConfig        `yaml:"gap"`
+	Realtime   RealtimeConfig   `yaml:"realtime"`
+	GapMonitor GapMonitorConfig `yaml:"gap_monitor"`
+	Rollup     RollupConfig     `yaml:"rollup"`
 }
 
 type ServerConfig struct {
@@ -76,6 +79,33 @@ type ExcludedRange struct {
 	From   string `yaml:"from"`
 	To     string `yaml:"to"`
 	Reason string `yaml:"reason"`
+}
+
+// RealtimeConfig — WebSocket-driven realtime ingest (added by
+// ws-realtime-and-gap-monitor change).  Defaults applied in
+// Validate(); YAML is purely override.
+type RealtimeConfig struct {
+	WSURL                     string  `yaml:"ws_url"`
+	WSSubscribeInterval       string  `yaml:"ws_subscribe_interval"`
+	HealthCheckPeriodSec      int     `yaml:"health_check_period_sec"`
+	SilenceReconnectSec       int     `yaml:"silence_reconnect_sec"`
+	SparsenessReconnectPct    float64 `yaml:"sparseness_reconnect_pct"`
+	SparsenessSymbolWindowSec int     `yaml:"sparseness_symbol_window_sec"`
+	BackoffInitialSec         int     `yaml:"backoff_initial_sec"`
+	BackoffCapSec             int     `yaml:"backoff_cap_sec"`
+}
+
+// GapMonitorConfig — periodic recent-window gap scan + REST repair.
+type GapMonitorConfig struct {
+	TickPeriodSec       int `yaml:"tick_period_sec"`
+	ScanWindowSec       int `yaml:"scan_window_sec"`
+	PerSymbolThrottleMs int `yaml:"per_symbol_throttle_ms"`
+}
+
+// RollupConfig — periodic 5m → higher-interval roll-up cron.
+type RollupConfig struct {
+	TickPeriodSec int `yaml:"tick_period_sec"`
+	ScanWindowSec int `yaml:"scan_window_sec"`
 }
 
 // Load reads YAML from path then applies environment variable overrides.
@@ -157,6 +187,50 @@ func (c *Config) Validate() error {
 	if c.Gateio.RequestTimeoutSec <= 0 {
 		c.Gateio.RequestTimeoutSec = 30
 	}
+
+	// Realtime defaults — see design.md D2/D3 for rationale.
+	if c.Realtime.WSURL == "" {
+		c.Realtime.WSURL = "wss://fx-ws.gateio.ws/v4/ws/usdt"
+	}
+	if c.Realtime.WSSubscribeInterval == "" {
+		c.Realtime.WSSubscribeInterval = "5m"
+	}
+	if c.Realtime.HealthCheckPeriodSec <= 0 {
+		c.Realtime.HealthCheckPeriodSec = 10
+	}
+	if c.Realtime.SilenceReconnectSec <= 0 {
+		c.Realtime.SilenceReconnectSec = 300 // 5 min
+	}
+	if c.Realtime.SparsenessReconnectPct <= 0 {
+		c.Realtime.SparsenessReconnectPct = 0.8
+	}
+	if c.Realtime.SparsenessSymbolWindowSec <= 0 {
+		c.Realtime.SparsenessSymbolWindowSec = 300 // 5 min
+	}
+	if c.Realtime.BackoffInitialSec <= 0 {
+		c.Realtime.BackoffInitialSec = 1
+	}
+	if c.Realtime.BackoffCapSec <= 0 {
+		c.Realtime.BackoffCapSec = 60
+	}
+	// Gap monitor defaults.
+	if c.GapMonitor.TickPeriodSec <= 0 {
+		c.GapMonitor.TickPeriodSec = 120 // 2 min
+	}
+	if c.GapMonitor.ScanWindowSec <= 0 {
+		c.GapMonitor.ScanWindowSec = 1800 // 30 min
+	}
+	if c.GapMonitor.PerSymbolThrottleMs <= 0 {
+		c.GapMonitor.PerSymbolThrottleMs = 5000 // 5 s
+	}
+	// Rollup cron defaults.
+	if c.Rollup.TickPeriodSec <= 0 {
+		c.Rollup.TickPeriodSec = 300 // 5 min
+	}
+	if c.Rollup.ScanWindowSec <= 0 {
+		c.Rollup.ScanWindowSec = 3600 // 60 min
+	}
+
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required config: %s", strings.Join(missing, ", "))
 	}
