@@ -58,15 +58,27 @@ func main() {
 	}
 	log.Printf("migrations applied")
 
-	// 3. Existing boot orchestrator (S3 backfill + REST gap-fill).
+	// 3. Refresh the symbol list SYNCHRONOUSLY before starting any of
+	//    the long-running loops.  Otherwise WS reads whatever stale
+	//    rows were left in `claw.symbols` from a prior boot (a fresh
+	//    boot would see 0 symbols and WS would idle) — racing the
+	//    sync service's symbol_service phase which fills it later.
+	//    See bug from 2026-05-14 dogfood: WS subscribed to 2 stale
+	//    symbols because the snapshot happened before the refresh.
+	symSvcStandalone := service.NewSymbolService(cfg.Gateio, cfg.Sync.TopSymbols, st)
+	refreshCtx, refreshCancel := context.WithTimeout(ctx, 30*time.Second)
+	if _, err := symSvcStandalone.Refresh(refreshCtx); err != nil {
+		log.Printf("symbol refresh failed: %v (proceeding with whatever's already in DB)", err)
+	}
+	refreshCancel()
+
+	// 4. Existing boot orchestrator (S3 backfill + REST gap-fill).
+	//    Note: RunBoot will ALSO call symbol refresh internally, which
+	//    is now a fast no-op since we just did it.
 	syncSvc := service.NewSyncService(*cfg, st)
 
-	// 4. Realtime ingest pipeline (added by ws-realtime-and-gap-monitor).
-	//    Subscriptions are derived from the symbols table — but at boot
-	//    that table may still be empty (S3 sync hasn't filled it yet).
-	//    We snapshot what's there RIGHT NOW; symbols added later get
-	//    picked up on next process restart.  Future work can add a
-	//    periodic symbol-list refresh inside WS itself.
+	// 5. Realtime ingest pipeline.  Snapshot symbols AFTER the
+	//    synchronous refresh above so WS subscribes to the full top-N.
 	symbols, err := st.ActiveSymbols(ctx, "futures", cfg.Sync.TopSymbols)
 	if err != nil {
 		log.Printf("active symbols: %v (proceeding with empty universe — WS will be idle)", err)

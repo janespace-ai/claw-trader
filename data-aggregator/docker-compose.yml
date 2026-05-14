@@ -39,6 +39,14 @@ services:
       DATA_AGGREGATOR_DATABASE_USER: claw
       DATA_AGGREGATOR_DATABASE_PASSWORD: claw
       DATA_AGGREGATOR_DATABASE_NAME: claw
+      # Sync tuning — local dev typically wants smaller windows than
+      # production (12 months × top 300).  Override via shell env when
+      # starting compose, e.g.:
+      #   DATA_AGGREGATOR_SYNC_TOP_SYMBOLS=200 \
+      #   DATA_AGGREGATOR_SYNC_MONTHS_BACK=2 \
+      #   docker compose up -d
+      DATA_AGGREGATOR_SYNC_TOP_SYMBOLS: "${DATA_AGGREGATOR_SYNC_TOP_SYMBOLS:-300}"
+      DATA_AGGREGATOR_SYNC_MONTHS_BACK: "${DATA_AGGREGATOR_SYNC_MONTHS_BACK:-12}"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
       interval: 30s

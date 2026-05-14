@@ -97,31 +97,32 @@ func (i *Ingester) connectAndServe(ctx context.Context, backoff *Backoff) error 
 	// First-message detector → backoff reset.
 	firstMsgSeen := false
 
-	// Health monitor — runs in a child goroutine, sends on chReconnect
-	// when the connection should be torn down.
-	chReconnect := make(chan string, 1)
+	// Health monitor — runs in a child goroutine.  When it decides
+	// the connection is unhealthy it CLOSES the conn directly; that
+	// causes our `conn.Read(ctx)` below to return an error and we
+	// fall back to the outer reconnect loop.  This avoids the trap
+	// of using per-Read ctx.WithTimeout, which the coder/websocket
+	// library interprets as "tear down the socket" — that pattern
+	// killed the connection every N seconds (dogfood 2026-05-14).
 	innerCtx, innerCancel := context.WithCancel(ctx)
 	defer innerCancel()
-	go i.healthLoop(innerCtx, chReconnect)
+	go i.healthCloseLoop(innerCtx, conn)
+
+	// Periodic Gate.io ping — without this, the server closes the
+	// connection after ~30-60 seconds of TCP silence (we observed
+	// EOF disconnects every ~60s during dogfood 2026-05-14).  Gate's
+	// docs say the channel-level keepalive is the client's
+	// responsibility.
+	go i.pingLoop(innerCtx, conn)
 
 	for {
-		select {
-		case reason := <-chReconnect:
-			i.state.IncrementReconnects()
-			return fmt.Errorf("health: %s", reason)
-		case <-ctx.Done():
-			return nil
-		default:
-		}
-
-		// Read one frame with a short deadline so we can poll the
-		// reconnect channel + ctx promptly.
-		readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
-		_, payload, err := conn.Read(readCtx)
-		readCancel()
+		// Block until a frame arrives or the connection breaks.  No
+		// per-read deadline.  Outer ctx cancel propagates here via
+		// the library and the loop exits cleanly.
+		_, payload, err := conn.Read(ctx)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				continue // poll again
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return nil
 			}
 			return fmt.Errorf("read: %w", err)
 		}
@@ -132,6 +133,56 @@ func (i *Ingester) connectAndServe(ctx context.Context, backoff *Backoff) error 
 			log.Printf("[ws] received first message")
 		}
 		i.handleFrame(ctx, payload)
+	}
+}
+
+// pingLoop sends a Gate.io application-level ping every 20 seconds.
+// Gate's WS server expects clients to keep the channel alive; without
+// it the server drops the conn after ~30-60s of silence even though
+// candlesticks updates ARE flowing (server-to-client traffic doesn't
+// reset the server's idle timer).
+//
+// The frame shape is Gate's documented application-protocol ping —
+// a JSON object with channel=futures.ping; the server echoes a pong
+// frame which we receive in the read loop and treat like any other
+// non-candlesticks event (no-op).
+func (i *Ingester) pingLoop(ctx context.Context, conn *websocket.Conn) {
+	t := time.NewTicker(20 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		ping := []byte(`{"time":` +
+			fmt.Sprintf("%d", time.Now().Unix()) +
+			`,"channel":"futures.ping"}`)
+		wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := conn.Write(wctx, websocket.MessageText, ping)
+		cancel()
+		if err != nil {
+			// Write failure usually means the conn is already dead;
+			// the read loop will discover it and trigger reconnect.
+			return
+		}
+	}
+}
+
+// healthCloseLoop is the action arm of the health monitor: when the
+// monitor signals reconnect, this goroutine closes the underlying
+// conn (which forces the main Read loop to exit with an error and
+// fall back into the outer reconnect-with-backoff loop).
+func (i *Ingester) healthCloseLoop(ctx context.Context, conn *websocket.Conn) {
+	signal := make(chan string, 1)
+	go i.healthLoop(ctx, signal)
+	select {
+	case <-ctx.Done():
+		return
+	case reason := <-signal:
+		log.Printf("[ws] health trigger reconnect: %s", reason)
+		i.state.IncrementReconnects()
+		_ = conn.Close(websocket.StatusGoingAway, "health: "+reason)
 	}
 }
 

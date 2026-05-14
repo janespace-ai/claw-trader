@@ -155,6 +155,19 @@ func applyEnvOverrides(cfg *Config) {
 			cfg.Server.Port = p
 		}
 	}
+	// Sync tuning overrides — useful for local-dev compose to shrink
+	// the backfill from "production: 12 months / top 300" to e.g.
+	// "local: 2 months / top 200" without editing the YAML.
+	if v := os.Getenv("DATA_AGGREGATOR_SYNC_TOP_SYMBOLS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Sync.TopSymbols = n
+		}
+	}
+	if v := os.Getenv("DATA_AGGREGATOR_SYNC_MONTHS_BACK"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Sync.MonthsBack = n
+		}
+	}
 }
 
 // Validate checks that required fields are populated.
@@ -221,7 +234,12 @@ func (c *Config) Validate() error {
 		c.GapMonitor.ScanWindowSec = 1800 // 30 min
 	}
 	if c.GapMonitor.PerSymbolThrottleMs <= 0 {
-		c.GapMonitor.PerSymbolThrottleMs = 5000 // 5 s
+		// 500 ms — at top-200 a full scan completes in ~100s, well
+		// inside the 2-min tick.  The earlier 5s setting turned each
+		// scan into a 16-minute serial walk and starved subsequent
+		// ticks (no gapmon log lines for first 16 min after boot).
+		// REST rate-limiter at the fetcher level still caps overall RPS.
+		c.GapMonitor.PerSymbolThrottleMs = 500
 	}
 	// Rollup cron defaults.
 	if c.Rollup.TickPeriodSec <= 0 {

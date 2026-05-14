@@ -36,7 +36,13 @@ services:
       DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
       SERVICE_API_AI_REVIEW_ENABLED: "${SERVICE_API_AI_REVIEW_ENABLED:-false}"
     ports:
-      - "8081:8081"
+      # Host-side port intentionally 18081 (not 8081) — Cursor IDE
+      # squats on 127.0.0.1:8081 on macOS dev machines, so requests
+      # to localhost:8081 RST before our container sees them.
+      # Container-internal port stays 8081 so SERVICE_API_CALLBACK_BASE
+      # (used between service-api and sandbox-service over the
+      # docker network) still works.
+      - "18081:8081"
     networks:
       - claw-net
       - claw-sandbox-net

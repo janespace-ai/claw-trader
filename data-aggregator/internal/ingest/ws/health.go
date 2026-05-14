@@ -10,11 +10,20 @@ import (
 // reconnect on either silence or sparseness.  See spec
 // requirements "Reconnect on Connection Silence" + "Reconnect on
 // Subscription Sparseness".
+//
+// Grace period: the sparseness check is skipped for the first
+// `SparsenessSymbolWindowSec` after this loop starts.  Without this,
+// a freshly-opened connection trivially reports "200/200 silent"
+// because per-symbol first messages haven't all arrived yet —
+// some less-active subs only push at bar-close (every 5 min).
+// The silence check has its own guard (only fires after first
+// message) so isn't affected.
 func (i *Ingester) healthLoop(ctx context.Context, signal chan<- string) {
 	period := time.Duration(i.cfg.HealthCheckPeriodSec) * time.Second
 	silenceWindow := time.Duration(i.cfg.SilenceReconnectSec) * time.Second
 	sparseWindow := time.Duration(i.cfg.SparsenessSymbolWindowSec) * time.Second
 	pct := i.cfg.SparsenessReconnectPct
+	startedAt := time.Now()
 
 	t := time.NewTicker(period)
 	defer t.Stop()
@@ -24,7 +33,19 @@ func (i *Ingester) healthLoop(ctx context.Context, signal chan<- string) {
 			return
 		case <-t.C:
 		}
-		if reason := i.evaluate(silenceWindow, sparseWindow, pct); reason != "" {
+		// Skip sparseness check during grace period.  Set to 2× the
+		// sparse window because at exactly 1× window, slow subs
+		// that hadn't yet hit their first bar-close were getting
+		// counted as silent the moment grace ended — observed in
+		// dogfood 2026-05-14 as a reconnect storm at boot+5min.
+		// Doubling grace gives every sub at least one full bar-close
+		// cycle to push its first message.
+		checkSparseness := time.Since(startedAt) >= 2*sparseWindow
+		var sparsePct float64
+		if checkSparseness {
+			sparsePct = pct
+		}
+		if reason := i.evaluate(silenceWindow, sparseWindow, sparsePct); reason != "" {
 			select {
 			case signal <- reason:
 			default:

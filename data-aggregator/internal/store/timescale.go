@@ -248,9 +248,12 @@ func (s *Store) InsertCandleIfAbsent(ctx context.Context, market, interval strin
 // gaps are computed in one round trip per symbol.
 func (s *Store) MissingTimestamps(ctx context.Context, market, interval, symbol string, from, to time.Time, intervalSec int) ([]time.Time, error) {
 	table := s.TableName(market, interval)
+	// `make_interval(secs => $3::int)` casts an integer to an INTERVAL
+	// without the text-concatenation step (`$3 || ' seconds'`) which
+	// pgx can't encode automatically because $3's type is ambiguous.
 	sql := fmt.Sprintf(`
 		SELECT expected.ts FROM (
-			SELECT generate_series($1::timestamptz, $2::timestamptz, ($3 || ' seconds')::interval) AS ts
+			SELECT generate_series($1::timestamptz, $2::timestamptz, make_interval(secs => $3::int)) AS ts
 		) expected
 		LEFT JOIN %s actual ON actual.ts = expected.ts AND actual.symbol = $4
 		WHERE actual.ts IS NULL
