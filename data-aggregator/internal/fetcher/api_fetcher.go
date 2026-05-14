@@ -191,6 +191,24 @@ func (f *APIFetcher) FillSymbol(ctx context.Context, symbol, interval string) (i
 	return totalRows, nil
 }
 
+// FetchRange fetches a small page of candles for (symbol, interval)
+// starting at `from`.  Used by the gap monitor for surgical
+// per-bar repairs — each call returns ≤ `limit` candles, sorted
+// ascending by ts.  Caller is expected to filter to the exact ts(s)
+// they need and INSERT-IF-ABSENT into the store.
+//
+// Public wrapper around the private `fetchPage`.  Bypasses the
+// per-symbol progress counters (those are for the boot full-sweep).
+func (f *APIFetcher) FetchRange(ctx context.Context, symbol, interval string, from time.Time, limit int) ([]model.Candlestick, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if err := f.limiter.Wait(ctx); err != nil {
+		return nil, err
+	}
+	return f.fetchPage(ctx, symbol, interval, from, limit)
+}
+
 // fetchPage requests a single page of candles starting from `from` with size `limit`.
 func (f *APIFetcher) fetchPage(ctx context.Context, symbol, interval string, from time.Time, limit int) ([]model.Candlestick, error) {
 	q := url.Values{}

@@ -29,15 +29,16 @@ func (a *Aggregator) AggregateAll(ctx context.Context) error {
 	return nil
 }
 
-// Aggregate runs 5m -> target (15m or 30m) aggregation, optionally scoped to [from, to].
+// Aggregate runs 5m -> target aggregation, optionally scoped to [from, to].
 // Zero-valued from/to means "all data".
+//
+// Supported targets: 15m, 30m, 1h, 4h, 1d.  All derive from the 5m
+// hypertable via time_bucket so the rollup cron can keep every
+// interval fresh as new 5m WS bars land.
 func (a *Aggregator) Aggregate(ctx context.Context, targetInterval string, from, to time.Time) error {
-	if targetInterval != "15m" && targetInterval != "30m" {
+	bucket, ok := bucketFor(targetInterval)
+	if !ok {
 		return fmt.Errorf("unsupported aggregation target %q", targetInterval)
-	}
-	bucket := "INTERVAL '15 minutes'"
-	if targetInterval == "30m" {
-		bucket = "INTERVAL '30 minutes'"
 	}
 
 	src := a.store.TableName("futures", "5m")
@@ -77,6 +78,28 @@ func (a *Aggregator) Aggregate(ctx context.Context, targetInterval string, from,
 	}
 	return nil
 }
+
+// bucketFor maps a target interval to its TimescaleDB bucket literal.
+// Returns false for unknown intervals.
+func bucketFor(target string) (string, bool) {
+	switch target {
+	case "15m":
+		return "INTERVAL '15 minutes'", true
+	case "30m":
+		return "INTERVAL '30 minutes'", true
+	case "1h":
+		return "INTERVAL '1 hour'", true
+	case "4h":
+		return "INTERVAL '4 hours'", true
+	case "1d":
+		return "INTERVAL '1 day'", true
+	}
+	return "", false
+}
+
+// DerivedIntervals lists every interval that the rollup cron should
+// (re-)aggregate from the 5m base after new bars land.
+var DerivedIntervals = []string{"15m", "30m", "1h", "4h", "1d"}
 
 // AggregateSymbolRange aggregates a specific (symbol, month) range — used after fresh S3
 // downloads to avoid reprocessing the entire history every time.
