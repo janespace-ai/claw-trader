@@ -272,11 +272,28 @@ function DiffPreviewMessage({
     before = JSON.stringify(meta.before.symbols ?? [], null, 2);
     after = JSON.stringify(meta.mutation.symbols, null, 2);
   } else if (meta.mutation.kind === 'filter') {
-    // Filter kind — don't render a diff card; render a status line.
+    // Filter kind — render a status line with a "跑" button so the
+    // user explicitly kicks off the screener.  Without the button
+    // the pill was decorative and the chat appeared stuck.  Matches
+    // the param-sweep pattern below.
     return (
       <div className="flex items-center gap-2 px-3 py-2 rounded-md bg-[color:var(--accent-primary-dim)] text-[11px] text-accent-primary">
         <span aria-hidden>⚙</span>
-        <span>{meta.mutation.filter.description}</span>
+        <span className="flex-1">{meta.mutation.filter.description}</span>
+        {!meta.resolved && (
+          <button
+            onClick={() => onApply?.(msg, meta)}
+            className="h-6 px-2 rounded text-[10px] font-semibold bg-accent-primary text-fg-inverse hover:opacity-90"
+          >
+            跑
+          </button>
+        )}
+        {meta.resolved === 'applied' && (
+          <span className="text-[10px] font-mono text-fg-muted">✓</span>
+        )}
+        {meta.resolved === 'rejected' && (
+          <span className="text-[10px] font-mono text-fg-muted">已拒绝</span>
+        )}
       </div>
     );
   } else {
