@@ -154,66 +154,72 @@ func (s *Store) ListActiveSymbols(ctx context.Context, market string, limit int)
 		return result, nil
 	}
 
-	// 2) Pull the last ~25 hours of 5m bars for every symbol in one
-	//    chunk-scoped scan — Timescale's chunk-by-time partitioning
-	//    handles this efficiently regardless of per-symbol indexing.
-	//    Then compute last + prev close per symbol in Go.
+	// 2) Pull recent 5m bars for every symbol in one chunk-scoped scan.
+	//    Window: 7 days back.  Wider than strictly needed (we only need
+	//    ~24h before the latest bar) BUT it covers the data-stale case
+	//    where the latest bar in the DB is itself days old — without
+	//    this width, a stale aggregator means every symbol's prev_close
+	//    lookup falls outside the window and pct silently goes nil
+	//    everywhere.  ~525k rows max for 250 symbols × 7d × 288 bars/d;
+	//    ~16 MB in memory, fits comfortably.
 	klinesTable := fmt.Sprintf("%s.%s_5m", s.schema, market)
 	barRows, err := s.pool.Query(ctx, fmt.Sprintf(`
 		SELECT symbol, ts, close
 		FROM %s
-		WHERE symbol = ANY($1) AND ts >= NOW() - INTERVAL '25 hours'
+		WHERE symbol = ANY($1) AND ts >= NOW() - INTERVAL '7 days'
 		ORDER BY symbol, ts
 	`, klinesTable), universe)
 	if err != nil {
 		// Soft-fail: still return the symbols, just with nil price/pct.
-		// (e.g. cold start before any klines exist for the market.)
 		return result, nil
 	}
 	defer barRows.Close()
 
-	// Walk the bars (already sorted by symbol asc, then ts asc) and for
-	// each symbol track the latest close + the latest close at-or-before
-	// the 24h cutoff.
-	cutoff := time.Now().UTC().Add(-24 * time.Hour)
-	type priceTrack struct {
-		last *float64
-		prev *float64
+	// Buffer per-symbol bars then compute last + 24h-before-last in
+	// memory.  Buffering (instead of streaming with running state) is
+	// what fixes the bug where a sparse window meant `last == prev`
+	// because the SAME row qualified for both — picking prev relative
+	// to last.ts requires knowing last first.
+	type barRow struct {
+		ts    time.Time
+		close float64
 	}
-	tracks := make(map[string]*priceTrack, len(universe))
+	bars := make(map[string][]barRow, len(universe))
 	for barRows.Next() {
 		var (
 			symbol string
-			ts     time.Time
-			close  float64
+			row    barRow
 		)
-		if err := barRows.Scan(&symbol, &ts, &close); err != nil {
+		if err := barRows.Scan(&symbol, &row.ts, &row.close); err != nil {
 			return nil, err
 		}
-		t, ok := tracks[symbol]
-		if !ok {
-			t = &priceTrack{}
-			tracks[symbol] = t
-		}
-		c := close // copy so &close doesn't alias the loop variable
-		t.last = &c
-		if !ts.After(cutoff) {
-			t.prev = &c
-		}
+		bars[symbol] = append(bars[symbol], row)
 	}
 	if err := barRows.Err(); err != nil {
 		return nil, err
 	}
 
+	// For each symbol, latest = last element (rows sorted ts ASC).
+	// prev = latest row whose ts is ≤ latest.ts - 24h.  Walk backward
+	// from the second-to-last element until we find one.
 	for i := range result {
-		t, ok := tracks[result[i].Symbol]
-		if !ok {
+		rows := bars[result[i].Symbol]
+		if len(rows) == 0 {
 			continue
 		}
-		result[i].LastPrice = t.last
-		if t.last != nil && t.prev != nil && *t.prev != 0 {
-			pct := (*t.last - *t.prev) / *t.prev * 100
-			result[i].Change24hPct = &pct
+		last := rows[len(rows)-1]
+		c := last.close
+		result[i].LastPrice = &c
+
+		cutoff := last.ts.Add(-24 * time.Hour)
+		for j := len(rows) - 2; j >= 0; j-- {
+			if !rows[j].ts.After(cutoff) {
+				if last.close != 0 && rows[j].close != 0 {
+					pct := (last.close - rows[j].close) / rows[j].close * 100
+					result[i].Change24hPct = &pct
+				}
+				break
+			}
 		}
 	}
 	return result, nil

@@ -156,6 +156,107 @@ func TestListActiveSymbols_PriceAndChange(t *testing.T) {
 	}
 }
 
+// TestListActiveSymbols_StaleData verifies the change_24h_pct
+// computation works even when ALL bars in the DB are days old
+// (data-aggregator hasn't been ingesting fresh data).  Previously
+// the 25h window + cutoff-from-NOW combo silently produced 0% for
+// every symbol because the same single bar qualified as both
+// "latest" and "prev" — bug fixed by widening the window to 7d
+// and pinning the cutoff to last.ts - 24h instead of NOW - 24h.
+func TestListActiveSymbols_StaleData(t *testing.T) {
+	st := testdb.New(t)
+	ctx := context.Background()
+
+	symbols := fmt.Sprintf("%s.symbols", st.Schema())
+	klines := fmt.Sprintf("%s.futures_5m", st.Schema())
+
+	if _, err := st.Pool().Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s (symbol, market, rank, volume_24h_quote, status) VALUES ($1,'futures',$2,$3,'active')`, symbols),
+		"BTC_USDT", 1, 1e9,
+	); err != nil {
+		t.Fatalf("seed symbol: %v", err)
+	}
+
+	// All bars are 3-4 days old.  No bars in last 25h.
+	now := time.Now().UTC()
+	staleBarTs := now.Add(-3 * 24 * time.Hour)
+	// "24h-before-latest" bar: 4 days ago, close=200
+	if _, err := st.Pool().Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s (ts, symbol, open, high, low, close, volume) VALUES ($1,$2,$3,$4,$5,$6,$7)`, klines),
+		staleBarTs.Add(-25*time.Hour), "BTC_USDT", 199.0, 201.0, 198.0, 200.0, 1234.0,
+	); err != nil {
+		t.Fatalf("seed stale prev: %v", err)
+	}
+	// Latest stale bar: 3 days ago, close=220 → +10%
+	if _, err := st.Pool().Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s (ts, symbol, open, high, low, close, volume) VALUES ($1,$2,$3,$4,$5,$6,$7)`, klines),
+		staleBarTs, "BTC_USDT", 219.0, 221.0, 218.0, 220.0, 5678.0,
+	); err != nil {
+		t.Fatalf("seed stale latest: %v", err)
+	}
+
+	got, err := st.ListActiveSymbols(ctx, "futures", 10)
+	if err != nil {
+		t.Fatalf("ListActiveSymbols: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 symbol, got %d", len(got))
+	}
+	row := got[0]
+	if row.LastPrice == nil || *row.LastPrice != 220.0 {
+		t.Errorf("LastPrice = %v, want 220 (stale latest)", row.LastPrice)
+	}
+	if row.Change24hPct == nil {
+		t.Fatal("Change24hPct unexpectedly nil — stale-data bug not fixed")
+	}
+	if pct := *row.Change24hPct; pct < 9.99 || pct > 10.01 {
+		t.Errorf("Change24hPct = %v, want ~10 even with stale data", pct)
+	}
+}
+
+// TestListActiveSymbols_SingleStaleBar verifies the specific
+// regression: when a symbol has exactly ONE bar in the lookback
+// window, change_24h_pct should be nil (we genuinely lack a 24h-ago
+// comparison point), NOT 0% from accidentally comparing the bar to
+// itself.
+func TestListActiveSymbols_SingleStaleBar(t *testing.T) {
+	st := testdb.New(t)
+	ctx := context.Background()
+
+	symbols := fmt.Sprintf("%s.symbols", st.Schema())
+	klines := fmt.Sprintf("%s.futures_5m", st.Schema())
+
+	if _, err := st.Pool().Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s (symbol, market, rank, volume_24h_quote, status) VALUES ($1,'futures',$2,$3,'active')`, symbols),
+		"BTC_USDT", 1, 1e9,
+	); err != nil {
+		t.Fatalf("seed symbol: %v", err)
+	}
+	// Exactly one bar in the recent window — no prev to compare to.
+	if _, err := st.Pool().Exec(ctx,
+		fmt.Sprintf(`INSERT INTO %s (ts, symbol, open, high, low, close, volume) VALUES ($1,$2,$3,$4,$5,$6,$7)`, klines),
+		time.Now().UTC().Add(-10*time.Minute), "BTC_USDT", 99.0, 101.0, 98.0, 100.0, 1234.0,
+	); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	got, err := st.ListActiveSymbols(ctx, "futures", 10)
+	if err != nil {
+		t.Fatalf("ListActiveSymbols: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1, got %d", len(got))
+	}
+	if got[0].LastPrice == nil || *got[0].LastPrice != 100.0 {
+		t.Errorf("LastPrice = %v, want 100", got[0].LastPrice)
+	}
+	// CRITICAL: must be nil, not 0%.  Frontend renders "—" for nil
+	// and "0.00%" for 0 — those have very different meanings.
+	if got[0].Change24hPct != nil {
+		t.Errorf("Change24hPct = %v, want nil (single bar — no comparison)", *got[0].Change24hPct)
+	}
+}
+
 func TestQueryGaps(t *testing.T) {
 	st := testdb.New(t)
 	ctx := context.Background()
